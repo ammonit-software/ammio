@@ -84,6 +84,12 @@ value_t var_get(const var_t *var, uint64_t *timestamp_ns);
 void var_set(var_t *var, value_t value);
 bool var_is_set(const var_t *var); // false until the first var_set()
 
+// Hold the lock to read or write several variables as one unit: other threads
+// see either all of the changes or none. The functions above may be called while
+// holding it. Keep it short, since every connection and client waits for it.
+void vars_lock(void);
+void vars_unlock(void);
+
 const char *dir_name(dir_t dir);
 
 #endif

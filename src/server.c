@@ -8,6 +8,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define POLL_MS 100 // how often server_run() checks the stop flag
@@ -46,11 +47,8 @@ static const char *const error_names[ERR_COUNT] = {
     [ERR_INVALID_VALUE] = "invalid value",
 };
 
-static char *handle_read(const var_t *var)
+static cJSON *var_to_json(const var_t *var, value_t value, uint64_t ts)
 {
-    uint64_t ts = 0;
-    value_t value = var_get(var, &ts);
-
     // "type" is the numeric type code here, as in ammio v0.5 (list_vars gives names).
     cJSON *obj = cJSON_CreateObject();
     cJSON_AddStringToObject(obj, "var_id", var_id(var));
@@ -61,10 +59,66 @@ static char *handle_read(const var_t *var)
     else
         cJSON_AddNumberToObject(obj, "value", value_to_double(var_type(var), value));
     cJSON_AddNumberToObject(obj, "timestamp", (double)ts);
+    return obj;
+}
+
+static char *handle_read(const var_t *var)
+{
+    uint64_t ts = 0;
+    value_t value = var_get(var, &ts);
+    return reply(var_to_json(var, value, ts));
+}
+
+// One consistent snapshot of several variables, in the order requested.
+static char *handle_read_many(const cJSON *ids)
+{
+    if (!cJSON_IsArray(ids))
+        return error(ERR_INVALID_CMD, "'var_ids' must be an array of strings");
+
+    typedef struct
+    {
+        const var_t *var;
+        value_t value;
+        uint64_t ts;
+    } entry_t;
+
+    size_t n = 0;
+    char *err = NULL;
+    entry_t *entries = calloc((size_t)cJSON_GetArraySize(ids) + 1, sizeof(*entries));
+    if (!entries)
+        return NULL;
+
+    const cJSON *id;
+    cJSON_ArrayForEach(id, ids)
+    {
+        if (!cJSON_IsString(id))
+            err = error(ERR_INVALID_CMD, "'var_ids' must be an array of strings");
+        else if (!(entries[n].var = vars_find(id->valuestring)))
+            err = error(ERR_NOT_FOUND, "unknown variable '%s'", id->valuestring);
+        if (err)
+        {
+            free(entries);
+            return err;
+        }
+        n++;
+    }
+
+    vars_lock();
+    for (size_t i = 0; i < n; i++)
+        entries[i].value = var_get(entries[i].var, &entries[i].ts);
+    vars_unlock();
+
+    cJSON *obj = cJSON_CreateObject();
+    cJSON *arr = cJSON_AddArrayToObject(obj, "vars");
+    for (size_t i = 0; i < n; i++)
+        cJSON_AddItemToArray(arr, var_to_json(entries[i].var, entries[i].value, entries[i].ts));
+    free(entries);
     return reply(obj);
 }
 
-static char *handle_write(var_t *var, const cJSON *json_value)
+// Checks that a client may write `json_value` to `var` and converts it.
+// Returns NULL if so, otherwise the error reply.
+static char *convert(const var_t *var, const cJSON *json_value, value_t *out)
 {
     if (var_dir(var) == DIR_OUTPUT)
         return error(ERR_READ_ONLY, "'%s' is an output and cannot be written", var_id(var));
@@ -79,17 +133,69 @@ static char *handle_write(var_t *var, const cJSON *json_value)
     else
         return error(ERR_INVALID_VALUE, "'value' must be a number or a boolean");
 
-    value_t value;
-    if (!value_from_double(var_type(var), d, &value))
+    if (!value_from_double(var_type(var), d, out))
         return error(ERR_INVALID_VALUE, "%.17g does not fit '%s' (%s)",
                      d, var_id(var), type_name(var_type(var)));
 
-    var_set(var, value);
     log_debug("api: %s = %.17g", var_id(var), d);
+    return NULL;
+}
 
+static char *reply_ok(void)
+{
     cJSON *obj = cJSON_CreateObject();
     cJSON_AddStringToObject(obj, "status", "ok");
     return reply(obj);
+}
+
+static char *handle_write(var_t *var, const cJSON *json_value)
+{
+    value_t value;
+    char *err = convert(var, json_value, &value);
+    if (err)
+        return err;
+    var_set(var, value);
+    return reply_ok();
+}
+
+// Writes all of the values as one unit, or none if any of them is invalid.
+static char *handle_write_many(const cJSON *values)
+{
+    if (!cJSON_IsObject(values))
+        return error(ERR_INVALID_CMD, "'values' must be an object of var_id: value");
+
+    typedef struct
+    {
+        var_t *var;
+        value_t value;
+    } entry_t;
+
+    size_t n = 0;
+    entry_t *entries = calloc((size_t)cJSON_GetArraySize(values) + 1, sizeof(*entries));
+    if (!entries)
+        return NULL;
+
+    const cJSON *item;
+    cJSON_ArrayForEach(item, values)
+    {
+        entry_t *e = &entries[n++];
+        e->var = vars_find(item->string);
+        char *err = e->var ? convert(e->var, item, &e->value)
+                           : error(ERR_NOT_FOUND, "unknown variable '%s'", item->string);
+        if (err)
+        {
+            free(entries);
+            return err;
+        }
+    }
+
+    vars_lock();
+    for (size_t i = 0; i < n; i++)
+        var_set(entries[i].var, entries[i].value);
+    vars_unlock();
+
+    free(entries);
+    return reply_ok();
 }
 
 static char *handle_list(void)
@@ -140,8 +246,14 @@ static char *dispatch(const cJSON *req)
                      cmd->valuestring);
 
     const cJSON *id = cJSON_GetObjectItemCaseSensitive(req, "var_id");
+    const char *many_key = is_read ? "var_ids" : "values";
+    const cJSON *many = cJSON_GetObjectItemCaseSensitive(req, many_key);
+    if (id && many)
+        return error(ERR_INVALID_CMD, "use either 'var_id' or '%s', not both", many_key);
+    if (many)
+        return is_read ? handle_read_many(many) : handle_write_many(many);
     if (!cJSON_IsString(id))
-        return error(ERR_INVALID_CMD, "missing 'var_id'");
+        return error(ERR_INVALID_CMD, "missing 'var_id' or '%s'", many_key);
 
     var_t *var = vars_find(id->valuestring);
     if (!var)

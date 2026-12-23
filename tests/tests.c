@@ -331,6 +331,80 @@ static int api_thread(void *arg)
     return 0;
 }
 
+static atomic_bool batch_stop = false;
+
+// Keeps "speed" and "t" equal, as a connection thread would. It does not go
+// through the API: server_handle() is only ever called from one thread.
+static int batch_writer(void *arg)
+{
+    (void)arg;
+    var_t *speed = vars_find("speed"), *t = vars_find("t");
+    for (int i = 0; !atomic_load(&batch_stop); i = (i + 1) % 1000)
+    {
+        vars_lock();
+        var_set(speed, (value_t){.u16 = (uint16_t)i});
+        var_set(t, (value_t){.f32 = (float)i});
+        vars_unlock();
+        thrd_yield();
+    }
+    return 0;
+}
+
+// Reads two variables in one batch; true if both have the same value.
+static bool batch_equal(const char *a, const char *b)
+{
+    char req[128];
+    snprintf(req, sizeof(req), "{\"cmd\":\"read\",\"var_ids\":[\"%s\",\"%s\"]}", a, b);
+    cJSON *r = api(req);
+    const cJSON *vars = cJSON_GetObjectItem(r, "vars");
+    const cJSON *va = cJSON_GetObjectItem(cJSON_GetArrayItem(vars, 0), "value");
+    const cJSON *vb = cJSON_GetObjectItem(cJSON_GetArrayItem(vars, 1), "value");
+    bool equal = cJSON_IsNumber(va) && cJSON_IsNumber(vb) && va->valuedouble == vb->valuedouble;
+    cJSON_Delete(r);
+    return equal;
+}
+
+static void test_api_batch(void)
+{
+    // Writes: all or none
+    CHECK(api_error("{\"cmd\":\"write\",\"values\":{\"speed\":7,\"on\":false,\"t\":2.5}}") == 0);
+    CHECK(api_read("speed", NULL) == 7 && api_read("on", NULL) == 0 && api_read("t", NULL) == 2.5);
+    CHECK(api_error("{\"cmd\":\"write\",\"values\":{\"speed\":8,\"t\":\"x\"}}") == ERR_INVALID_VALUE);
+    CHECK(api_error("{\"cmd\":\"write\",\"values\":{\"speed\":8,\"state\":1}}") == ERR_READ_ONLY);
+    CHECK(api_error("{\"cmd\":\"write\",\"values\":{\"speed\":8,\"nope\":1}}") == ERR_NOT_FOUND);
+    CHECK(api_error("{\"cmd\":\"write\",\"values\":[8]}") == ERR_INVALID_CMD);
+    CHECK(api_error("{\"cmd\":\"write\",\"var_id\":\"speed\",\"value\":8,\"values\":{}}") == ERR_INVALID_CMD);
+    CHECK(api_read("speed", NULL) == 7);
+
+    // Reads: same fields as a single read, in the order requested
+    cJSON *r = api("{\"cmd\":\"read\",\"var_ids\":[\"t\",\"state\",\"speed\"]}");
+    const cJSON *vars = cJSON_GetObjectItem(r, "vars");
+    CHECK(cJSON_GetArraySize(vars) == 3);
+    const cJSON *t = cJSON_GetArrayItem(vars, 0), *state = cJSON_GetArrayItem(vars, 1);
+    CHECK(strcmp(cJSON_GetObjectItem(t, "var_id")->valuestring, "t") == 0);
+    CHECK(cJSON_GetObjectItem(t, "value")->valuedouble == 2.5);
+    CHECK(cJSON_GetObjectItem(t, "timestamp")->valuedouble > 0);
+    CHECK(strcmp(cJSON_GetObjectItem(state, "dir")->valuestring, "output") == 0);
+    CHECK(cJSON_GetObjectItem(state, "timestamp")->valuedouble == 0);
+    cJSON_Delete(r);
+    CHECK(api_error("{\"cmd\":\"read\",\"var_ids\":[\"speed\",\"nope\"]}") == ERR_NOT_FOUND);
+    CHECK(api_error("{\"cmd\":\"read\",\"var_ids\":[\"speed\",1]}") == ERR_INVALID_CMD);
+    CHECK(api_error("{\"cmd\":\"read\",\"var_ids\":\"speed\"}") == ERR_INVALID_CMD);
+    CHECK(api_error("{\"cmd\":\"read\",\"var_id\":\"speed\",\"var_ids\":[]}") == ERR_INVALID_CMD);
+
+    // A batch read never sees half of an update
+    CHECK(api_error("{\"cmd\":\"write\",\"values\":{\"speed\":0,\"t\":0}}") == 0);
+    atomic_store(&batch_stop, false);
+    thrd_t writer;
+    thrd_create(&writer, batch_writer, NULL);
+    int torn = 0;
+    for (int i = 0; i < 5000; i++)
+        torn += !batch_equal("speed", "t");
+    atomic_store(&batch_stop, true);
+    thrd_join(writer, NULL);
+    CHECK(torn == 0);
+}
+
 static void test_api(void)
 {
     CHECK(load("{\"plc\":{" MB ",\"port\":1,"
@@ -381,6 +455,9 @@ static void test_api(void)
     CHECK(api_error("{\"cmd\":\"write\",\"var_id\":\"speed\",\"value\":1.5}") == ERR_INVALID_VALUE);
     CHECK(api_error("{\"cmd\":\"write\",\"var_id\":\"on\",\"value\":2}") == ERR_INVALID_VALUE);
     CHECK(api_read("speed", NULL) == 1234); // rejected writes change nothing
+
+    test_api_batch();
+    CHECK(api_write("speed", 1234));
 
     // Same API over a real nng socket; messages are not NUL-terminated.
     atomic_store(&api_stop, false);
@@ -861,6 +938,21 @@ static void test_trdp(void)
     EVENTUALLY(api_read("tx_flags", NULL) == 0xA0);  // whole bitset of an input: assembled bits
     CHECK(api_error("{\"cmd\":\"write\",\"var_id\":\"tx_flags\",\"value\":1}") == ERR_READ_ONLY);
     CHECK(api_write("loop.etb", 5));                 // topology counter
+
+    // A batch write is sent in one telegram and received as one
+    CHECK(api_error("{\"cmd\":\"write\",\"values\":{\"tx_speed\":0,\"tx_delta\":0}}") == 0);
+    EVENTUALLY(api_read("rx_delta", NULL) == 0);
+    int torn = 0;
+    for (int i = 1; i <= 20000; i++)
+    {
+        char req[96];
+        snprintf(req, sizeof(req), "{\"cmd\":\"write\",\"values\":{\"tx_speed\":%d,\"tx_delta\":%d}}", i, i);
+        cJSON_Delete(api(req));
+        torn += !batch_equal("rx_speed", "rx_delta");
+    }
+    CHECK(torn == 0);
+    CHECK(api_write("tx_speed", 513));
+    EVENTUALLY(api_read("rx_speed", NULL) == 513);
 
     // enable_id: 0 stops publishing, 1 starts again
     quiet(true); // the subscriber's timeout is reported on purpose

@@ -214,7 +214,7 @@ static once_flag values_once = ONCE_FLAG_INIT;
 
 static void values_init(void)
 {
-    mtx_init(&values_mutex, mtx_plain);
+    mtx_init(&values_mutex, mtx_plain | mtx_recursive); // var_get/var_set nest in vars_lock
 }
 
 var_t *vars_add(const char *id, type_t type, dir_t dir)
@@ -284,6 +284,17 @@ void vars_clear(void)
 const char *var_id(const var_t *var) { return var->id; }
 type_t var_type(const var_t *var) { return var->type; }
 dir_t var_dir(const var_t *var) { return var->dir; }
+
+void vars_lock(void)
+{
+    call_once(&values_once, values_init);
+    mtx_lock(&values_mutex);
+}
+
+void vars_unlock(void)
+{
+    mtx_unlock(&values_mutex);
+}
 
 value_t var_get(const var_t *var, uint64_t *timestamp_ns)
 {

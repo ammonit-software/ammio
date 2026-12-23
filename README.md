@@ -91,6 +91,8 @@ Clients send JSON requests over nng REQ/REP (TCP by default). Every request gets
 |---|---|
 | `{"cmd": "read", "var_id": "x"}` | `{"var_id": "x", "type": 2, "dir": "output", "value": 42, "timestamp": 1732460000123456789}` |
 | `{"cmd": "write", "var_id": "x", "value": 42}` | `{"status": "ok"}` |
+| `{"cmd": "read", "var_ids": ["x", "y"]}` | `{"vars": [{"var_id": "x", ...}, {"var_id": "y", ...}]}`, each entry as in a single `read` |
+| `{"cmd": "write", "values": {"x": 42, "y": true}}` | `{"status": "ok"}` |
 | `{"cmd": "list_vars"}` | `{"vars": [{"var_id": "x", "type": "uint16", "dir": "output"}, ...]}` |
 | `{"cmd": "list_errors"}` | `{"errors": {"0": "ok", "1": "variable not found", ...}}` |
 
@@ -98,6 +100,8 @@ Clients send JSON requests over nng REQ/REP (TCP by default). Every request gets
 - In `read`, `type` is a numeric code: `0` uint8, `1` int8, `2` uint16, `3` int16, `4` uint32, `5` int32, `6` float32, `7` float64, `8` bool. `list_vars` gives the names.
 - `timestamp` is the time of the last update, in nanoseconds since the Unix epoch: the last client write for inputs, the last value received from the SUT for outputs. `0` means never updated. Use it to detect stale data.
 - Writes are exact. A value that doesn't fit the variable's type (out of range, or a fraction for an integer type) is rejected, never truncated.
+- Reading several variables (`var_ids`) returns one consistent snapshot, in the order requested. An unknown id fails the whole request.
+- Writing several variables (`values`) applies all of them at once, or none if any is invalid. Use it for values that belong together: a TRDP telegram or an OPC UA write request never carries half of the update. Modbus still sends one request per variable, one after another.
 
 Errors are returned as `{"error": <code>, "message": "<what went wrong>"}`:
 
@@ -106,7 +110,7 @@ Errors are returned as `{"error": <code>, "message": "<what went wrong>"}`:
 | 1 | Unknown variable |
 | 2 | Variable is read-only (an output) |
 | 3 | Request is not a JSON object |
-| 4 | Unknown command, or missing `cmd` / `var_id` |
+| 4 | Unknown command, or missing or malformed `cmd` / `var_id` / `var_ids` / `values` |
 | 5 | `write` without `value` |
 | 6 | Value doesn't fit the variable's type |
 
