@@ -82,6 +82,7 @@ dir_t var_dir(const var_t *var);
 // timestamp_ns (optional): wall-clock time of the last update, 0 if never set.
 value_t var_get(const var_t *var, uint64_t *timestamp_ns);
 void var_set(var_t *var, value_t value);
+bool var_is_set(const var_t *var); // false until the first var_set()
 
 const char *dir_name(dir_t dir);
 
