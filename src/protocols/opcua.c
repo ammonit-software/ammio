@@ -18,6 +18,7 @@ typedef struct
     var_t *var;
     UA_NodeId node;
     const UA_DataType *ua_type;
+    bool sent; // input: part of the current Write request
     bool failing;
 } node_t;
 
@@ -30,7 +31,7 @@ typedef struct
     node_t *nodes; // inputs first, then outputs
     size_t input_count, count;
 
-    // Prebuilt requests (node ids are shallow copies of nodes[i].node)
+    // Request buffers (node ids are shallow copies of nodes[i].node)
     UA_WriteValue *writes;
     value_t *write_values;
     UA_ReadValueId *reads;
@@ -185,7 +186,6 @@ static void *opcua_create(const char *conn, const cJSON *spec, uint32_t *period_
     for (size_t i = 0; i < o->input_count; i++)
     {
         UA_WriteValue_init(&o->writes[i]);
-        o->writes[i].nodeId = o->nodes[i].node;
         o->writes[i].attributeId = UA_ATTRIBUTEID_VALUE;
         o->writes[i].value.hasValue = true;
     }
@@ -232,30 +232,41 @@ static void report_status(opcua_conn_t *o, node_t *n, const char *op, UA_StatusC
 
 static int write_inputs(opcua_conn_t *o, char *err, size_t err_len)
 {
+    // Inputs without a value yet are left out: the server keeps its own value.
+    size_t n = 0;
     for (size_t i = 0; i < o->input_count; i++)
     {
-        o->write_values[i] = var_get(o->nodes[i].var, NULL);
+        node_t *node = &o->nodes[i];
+        node->sent = var_is_set(node->var);
+        if (!node->sent)
+            continue;
+        o->writes[n].nodeId = node->node;
+        o->write_values[n] = var_get(node->var, NULL);
         // value_t members share offset 0 and match the OPC UA scalar layouts
-        UA_Variant_setScalar(&o->writes[i].value.value, &o->write_values[i], o->nodes[i].ua_type);
+        UA_Variant_setScalar(&o->writes[n].value.value, &o->write_values[n], node->ua_type);
+        n++;
     }
+    if (n == 0)
+        return 0;
 
     UA_WriteRequest req;
     UA_WriteRequest_init(&req);
     req.nodesToWrite = o->writes;
-    req.nodesToWriteSize = o->input_count;
+    req.nodesToWriteSize = n;
     UA_WriteResponse resp = UA_Client_Service_write(o->client, req);
 
     int rc = 0;
     UA_StatusCode sc = resp.responseHeader.serviceResult;
-    if (sc != UA_STATUSCODE_GOOD || resp.resultsSize != o->input_count)
+    if (sc != UA_STATUSCODE_GOOD || resp.resultsSize != n)
     {
         snprintf(err, err_len, "write: %s", UA_StatusCode_name(sc));
         rc = -1;
     }
     else
     {
-        for (size_t i = 0; i < o->input_count; i++)
-            report_status(o, &o->nodes[i], "write", resp.results[i]);
+        for (size_t i = 0, r = 0; i < o->input_count; i++)
+            if (o->nodes[i].sent)
+                report_status(o, &o->nodes[i], "write", resp.results[r++]);
     }
     UA_WriteResponse_clear(&resp);
     return rc;

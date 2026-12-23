@@ -295,6 +295,13 @@ value_t var_get(const var_t *var, uint64_t *timestamp_ns)
     return v;
 }
 
+bool var_is_set(const var_t *var)
+{
+    uint64_t timestamp_ns;
+    var_get(var, &timestamp_ns);
+    return timestamp_ns != 0;
+}
+
 void var_set(var_t *var, value_t value)
 {
     struct timespec ts;

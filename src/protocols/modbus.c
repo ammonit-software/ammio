@@ -323,6 +323,8 @@ static int modbus_cycle(void *self, char *err, size_t err_len)
 
         if (i < m->input_count)
         {
+            if (!var_is_set(r->var))
+                continue; // no value yet: leave the device's own value alone
             encode(m, r, regs);
             rc = modbus_write_registers(m->ctx, r->address, r->count, regs);
         }
