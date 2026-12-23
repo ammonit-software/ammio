@@ -129,7 +129,7 @@ Ready-to-use examples are in [`config/`](config).
 
 ### Modbus
 
-ammio is the Modbus master (client). It writes inputs to holding registers and reads outputs from holding registers, once per `period_ms`.
+ammio is the Modbus master (client). Once per `period_ms` it writes inputs to holding registers or coils, and reads outputs from any of the four Modbus data areas.
 
 ```json
 {
@@ -152,7 +152,16 @@ ammio is the Modbus master (client). It writes inputs to holding registers and r
 | `period_ms` | `100` | Read/write cycle |
 | `word_order` | `"big"` | Word order of 32/64-bit values: `"big"` = high word first (standard), `"little"` = low word first |
 
-Variables: `var_id`, `address` (0-based register), `type`. 8- and 16-bit types use one register, 32-bit types use two, `float64` uses four.
+Variables: `var_id`, `address` (0-based), `type`, and optionally `area`. In register areas, 8- and 16-bit types use one register, 32-bit types use two, `float64` uses four.
+
+| `area` | Modbus table | Direction | Types |
+|---|---|---|---|
+| `"holding"` (default) | Holding registers | inputs, outputs | all |
+| `"coil"` | Coils | inputs, outputs | `bool` |
+| `"input_register"` | Input registers | outputs | all |
+| `"discrete_input"` | Discrete inputs | outputs | `bool` |
+
+Each area has its own addresses, so coil 0 and holding register 0 are different variables. `inputs` and `outputs` keep their ammio meaning (see the table above): a Modbus *input register* or *discrete input* is something the SUT produces, so it goes in `outputs`.
 
 ### OPC UA
 
