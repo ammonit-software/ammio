@@ -234,6 +234,7 @@ static int write_inputs(opcua_conn_t *o, char *err, size_t err_len)
 {
     // Inputs without a value yet are left out: the server keeps its own value.
     size_t n = 0;
+    vars_lock(); // one snapshot, so a batch write is never split over two requests
     for (size_t i = 0; i < o->input_count; i++)
     {
         node_t *node = &o->nodes[i];
@@ -246,6 +247,7 @@ static int write_inputs(opcua_conn_t *o, char *err, size_t err_len)
         UA_Variant_setScalar(&o->writes[n].value.value, &o->write_values[n], node->ua_type);
         n++;
     }
+    vars_unlock();
     if (n == 0)
         return 0;
 
@@ -292,6 +294,7 @@ static int read_outputs(opcua_conn_t *o, char *err, size_t err_len)
     }
     else
     {
+        vars_lock(); // clients see the whole response at once
         for (size_t i = 0; i < n_out; i++)
         {
             node_t *n = &o->nodes[o->input_count + i];
@@ -318,6 +321,7 @@ static int read_outputs(opcua_conn_t *o, char *err, size_t err_len)
             var_set(n->var, v);
             conn_report(o->conn, var_id(n->var), &n->failing, NULL);
         }
+        vars_unlock();
     }
     UA_ReadResponse_clear(&resp);
     return rc;

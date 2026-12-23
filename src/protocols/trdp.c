@@ -217,9 +217,12 @@ static void instance_remove(const trdp_conn_t *t)
 }
 
 // --- Pd payload <-> variables ------------------------------------------------
+// A telegram is sent and stored as one unit (vars_lock), so neither side ever
+// sees half of an update.
 
 static void pd_encode(pd_t *pd)
 {
+    vars_lock();
     memset(pd->buf, 0, pd->size);
     for (size_t i = 0; i < pd->field_count; i++)
     {
@@ -243,10 +246,12 @@ static void pd_encode(pd_t *pd)
                 var_set(f->var, now);
         }
     }
+    vars_unlock();
 }
 
 static void pd_decode(pd_t *pd, uint32_t received)
 {
+    vars_lock();
     for (size_t i = 0; i < pd->field_count; i++)
     {
         const field_t *f = &pd->fields[i];
@@ -261,6 +266,7 @@ static void pd_decode(pd_t *pd, uint32_t received)
             v.b = (pd->buf[f->offset] & (0x80u >> f->bit)) != 0;
         var_set(f->var, v);
     }
+    vars_unlock();
 }
 
 // --- Md payload <-> variables ------------------------------------------------
@@ -277,6 +283,7 @@ static uint32_t md_serialize(md_t *md)
     uint8_t *buf = md->buf;
     uint32_t off = 0;
     memset(buf, 0, md->max_size);
+    vars_lock();
 
     for (size_t i = 0; i < md->field_count; i++)
     {
@@ -310,6 +317,7 @@ static uint32_t md_serialize(md_t *md)
             }
         }
     }
+    vars_unlock();
     return off;
 }
 
@@ -1073,7 +1081,9 @@ static void md_callback(void *ref, TRDP_APP_SESSION_T app, const TRDP_MD_INFO_T 
 
     if (enabled(md->enable))
     {
+        vars_lock();
         md_deserialize(md, data, data ? size : 0);
+        vars_unlock();
         log_debug("%s: received %s %s (%u bytes)", conn, msg_names[md->kind], md->label, size);
     }
 
@@ -1231,7 +1241,14 @@ static void pd_receive(trdp_conn_t *t, pd_t *pd)
 
 static void pd_send(trdp_conn_t *t, pd_t *pd)
 {
+    // The enable flag and the values belong to the same snapshot. TRDP calls stay
+    // outside the lock, because TRDP calls back into ammio with its own locks held.
+    vars_lock();
     bool on = pd_wanted(pd);
+    if (on)
+        pd_encode(pd);
+    vars_unlock();
+
     if (on && !pd->handle)
     {
         TRDP_ERR_T rc = pd_publish(t, pd);
@@ -1247,21 +1264,25 @@ static void pd_send(trdp_conn_t *t, pd_t *pd)
         log_info("%s: stopped publishing %s", t->conn, pd->label);
     }
     if (pd->handle)
-    {
-        pd_encode(pd);
         tlp_put(t->session, (TRDP_PUB_T)pd->handle, pd->buf, pd->size);
-    }
 }
 
 // Inputs Mn/Mr are sent once each time the client sets their enable flag.
 static void md_send(trdp_conn_t *t, md_t *md)
 {
-    if (var_get(md->enable, NULL).u8 == 0)
+    vars_lock(); // the flag and the values belong to the same snapshot
+    bool raised = var_get(md->enable, NULL).u8 != 0;
+    UINT32 size = 0;
+    if (raised)
+    {
+        value_t off = {.u8 = 0};
+        var_set(md->enable, off);
+        size = md_serialize(md);
+    }
+    vars_unlock();
+    if (!raised)
         return;
-    value_t off = {.u8 = 0};
-    var_set(md->enable, off);
 
-    UINT32 size = md_serialize(md);
     TRDP_ERR_T rc;
     if (md->kind == MSG_MN)
     {
