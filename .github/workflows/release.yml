@@ -6,7 +6,8 @@ on:
 
 jobs:
   build-linux:
-    runs-on: ubuntu-latest
+    # Pinned: a binary built on a newer Ubuntu needs a newer glibc and does not start on older systems
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
