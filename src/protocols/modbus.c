@@ -1,5 +1,5 @@
-// Modbus TCP / RTU master. Inputs are written to holding registers,
-// outputs are read from holding registers, once per period.
+// Modbus TCP / RTU master. Once per period, inputs are written to holding
+// registers or coils, and outputs are read from any of the four data areas.
 
 #include "../json.h"
 #include "../log.h"
@@ -12,11 +12,34 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef enum
+{
+    AREA_HOLDING,
+    AREA_COIL,
+    AREA_INPUT_REGISTER, // read-only
+    AREA_DISCRETE_INPUT, // read-only
+    AREA_COUNT
+} area_t;
+
+static const struct
+{
+    const char *name;  // value of "area" in the config
+    const char *label; // for messages
+    bool bits;         // single bits instead of 16-bit registers
+    bool read_only;
+} area_info[AREA_COUNT] = {
+    [AREA_HOLDING]        = {"holding",        "holding register", false, false},
+    [AREA_COIL]           = {"coil",           "coil",             true,  false},
+    [AREA_INPUT_REGISTER] = {"input_register", "input register",   false, true},
+    [AREA_DISCRETE_INPUT] = {"discrete_input", "discrete input",   true,  true},
+};
+
 typedef struct
 {
     var_t *var;
+    area_t area;
     uint16_t address;
-    uint16_t count; // registers used by the type
+    uint16_t count; // registers used by the type, or 1 bit
     bool failing;
 } reg_t;
 
@@ -83,9 +106,36 @@ static value_t decode(const modbus_conn_t *m, const reg_t *r, const uint16_t *re
 
 // --- config ------------------------------------------------------------------
 
+// Optional "area" key; checks that it suits the variable's direction and type.
+static bool get_area(const cJSON *item, const char *ctx, dir_t dir, area_t *out)
+{
+    const char *name = NULL;
+    if (!json_get_string(item, "area", ctx, &name))
+        return false;
+    if (!name)
+        return true;
+
+    int area = 0;
+    while (area < AREA_COUNT && strcmp(area_info[area].name, name) != 0)
+        area++;
+    if (area == AREA_COUNT)
+    {
+        log_error("%s.area: unknown area '%s' (expected: holding, coil, input_register, discrete_input)",
+                  ctx, name);
+        return false;
+    }
+    if (dir == DIR_INPUT && area_info[area].read_only)
+    {
+        log_error("%s.area: '%s' is read-only in Modbus; inputs can use holding or coil", ctx, name);
+        return false;
+    }
+    *out = (area_t)area;
+    return true;
+}
+
 static bool parse_regs(modbus_conn_t *m, const cJSON *arr, const char *key, dir_t dir)
 {
-    static const char *const keys[] = {"var_id", "name", "address", "type", NULL};
+    static const char *const keys[] = {"var_id", "name", "area", "address", "type", NULL};
     bool ok = true;
     int index = 0;
     const cJSON *item;
@@ -98,6 +148,7 @@ static bool parse_regs(modbus_conn_t *m, const cJSON *arr, const char *key, dir_
         const char *id = NULL, *label = NULL;
         uint32_t address = 0;
         type_t type = TYPE_UINT16;
+        area_t area = AREA_HOLDING;
         if (!cJSON_IsObject(item))
         {
             log_error("%s: must be an object", ctx);
@@ -110,13 +161,21 @@ static bool parse_regs(modbus_conn_t *m, const cJSON *arr, const char *key, dir_
         (void)label;
         item_ok &= json_need_uint(item, "address", ctx, 0, 65535, &address);
         item_ok &= json_need_type(item, ctx, &type);
+        item_ok &= get_area(item, ctx, dir, &area);
         if (!item_ok)
         {
             ok = false;
             continue;
         }
 
-        uint16_t count = reg_count(type);
+        if (area_info[area].bits && type != TYPE_BOOL)
+        {
+            log_error("%s.type: must be bool, area '%s' holds single bits", ctx, area_info[area].name);
+            ok = false;
+            continue;
+        }
+
+        uint16_t count = area_info[area].bits ? 1 : reg_count(type);
         if (address + count > 65536)
         {
             log_error("%s: %s at address %u goes past register 65535", ctx, type_name(type), address);
@@ -130,7 +189,8 @@ static bool parse_regs(modbus_conn_t *m, const cJSON *arr, const char *key, dir_
             ok = false;
             continue;
         }
-        m->regs[m->count++] = (reg_t){.var = var, .address = (uint16_t)address, .count = count};
+        m->regs[m->count++] = (reg_t){
+            .var = var, .area = area, .address = (uint16_t)address, .count = count};
     }
     return ok;
 }
@@ -143,11 +203,12 @@ static bool check_overlaps(const modbus_conn_t *m)
         for (size_t j = i + 1; j < m->count; j++)
         {
             const reg_t *a = &m->regs[i], *b = &m->regs[j];
-            if (a->address < b->address + b->count && b->address < a->address + a->count)
+            if (a->area == b->area && a->address < b->address + b->count &&
+                b->address < a->address + a->count)
             {
-                log_error("%s: '%s' (registers %u..%u) overlaps '%s' (registers %u..%u)", m->conn,
-                          var_id(a->var), a->address, a->address + a->count - 1,
-                          var_id(b->var), b->address, b->address + b->count - 1);
+                log_error("%s: '%s' (%ss %u..%u) overlaps '%s' (%ss %u..%u)", m->conn,
+                          var_id(a->var), area_info[a->area].label, a->address, a->address + a->count - 1,
+                          var_id(b->var), area_info[b->area].label, b->address, b->address + b->count - 1);
                 ok = false;
             }
         }
@@ -311,6 +372,38 @@ static bool is_exception(int e)
     return e >= EMBXILFUN && e <= EMBXGTAR;
 }
 
+// Both return the number of registers or bits transferred, or -1 (see errno).
+static int write_reg(modbus_conn_t *m, const reg_t *r)
+{
+    if (r->area == AREA_COIL)
+        return modbus_write_bit(m->ctx, r->address, var_get(r->var, NULL).b);
+
+    uint16_t regs[4] = {0};
+    encode(m, r, regs);
+    return modbus_write_registers(m->ctx, r->address, r->count, regs);
+}
+
+static int read_reg(modbus_conn_t *m, const reg_t *r, value_t *out)
+{
+    uint16_t regs[4] = {0};
+    uint8_t bit = 0;
+    int rc = -1;
+
+    switch (r->area)
+    {
+        case AREA_COIL:           rc = modbus_read_bits(m->ctx, r->address, 1, &bit); break;
+        case AREA_DISCRETE_INPUT: rc = modbus_read_input_bits(m->ctx, r->address, 1, &bit); break;
+        case AREA_INPUT_REGISTER: rc = modbus_read_input_registers(m->ctx, r->address, r->count, regs); break;
+        default:                  rc = modbus_read_registers(m->ctx, r->address, r->count, regs); break;
+    }
+
+    if (area_info[r->area].bits)
+        *out = (value_t){.b = bit != 0};
+    else
+        *out = decode(m, r, regs);
+    return rc;
+}
+
 static int modbus_cycle(void *self, char *err, size_t err_len)
 {
     modbus_conn_t *m = self;
@@ -318,18 +411,8 @@ static int modbus_cycle(void *self, char *err, size_t err_len)
     for (size_t i = 0; i < m->count; i++)
     {
         reg_t *r = &m->regs[i];
-        uint16_t regs[4] = {0};
-        int rc;
-
-        if (i < m->input_count)
-        {
-            encode(m, r, regs);
-            rc = modbus_write_registers(m->ctx, r->address, r->count, regs);
-        }
-        else
-        {
-            rc = modbus_read_registers(m->ctx, r->address, r->count, regs);
-        }
+        value_t value = {0};
+        int rc = i < m->input_count ? write_reg(m, r) : read_reg(m, r, &value);
 
         if (rc != r->count)
         {
@@ -340,14 +423,15 @@ static int modbus_cycle(void *self, char *err, size_t err_len)
                 return -1;
             }
             char problem[160];
-            snprintf(problem, sizeof(problem), "%s register %u: %s",
-                     i < m->input_count ? "cannot write" : "cannot read", r->address, modbus_strerror(e));
+            snprintf(problem, sizeof(problem), "%s %s %u: %s",
+                     i < m->input_count ? "cannot write" : "cannot read",
+                     area_info[r->area].label, r->address, modbus_strerror(e));
             conn_report(m->conn, var_id(r->var), &r->failing, problem);
             continue;
         }
 
         if (i >= m->input_count)
-            var_set(r->var, decode(m, r, regs));
+            var_set(r->var, value);
         conn_report(m->conn, var_id(r->var), &r->failing, NULL);
     }
     return 0;

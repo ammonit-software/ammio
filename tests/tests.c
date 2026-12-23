@@ -220,6 +220,13 @@ static void test_config(void)
         "{\"a\":{" MB ",\"period_ms\":0,\"outputs\":[{\"var_id\":\"x\",\"address\":0,\"type\":\"uint16\"}]}}",
         "{\"a\":{" MB ",\"outputs\":[{\"var_id\":\"x\",\"address\":-1,\"type\":\"uint16\"}]}}",
         "{\"a\":{" MB ",\"outputs\":[{\"var_id\":\"x\",\"address\":0.5,\"type\":\"uint16\"}]}}",
+        // modbus areas: unknown, non-bool bits, read-only inputs, overlap
+        "{\"a\":{" MB ",\"outputs\":[{\"var_id\":\"x\",\"area\":\"coils\",\"address\":0,\"type\":\"bool\"}]}}",
+        "{\"a\":{" MB ",\"outputs\":[{\"var_id\":\"x\",\"area\":\"coil\",\"address\":0,\"type\":\"uint8\"}]}}",
+        "{\"a\":{" MB ",\"outputs\":[{\"var_id\":\"x\",\"area\":\"discrete_input\",\"address\":0,\"type\":\"uint16\"}]}}",
+        "{\"a\":{" MB ",\"inputs\":[{\"var_id\":\"x\",\"area\":\"input_register\",\"address\":0,\"type\":\"uint16\"}]}}",
+        "{\"a\":{" MB ",\"inputs\":[{\"var_id\":\"x\",\"area\":\"discrete_input\",\"address\":0,\"type\":\"bool\"}]}}",
+        "{\"a\":{" MB ",\"inputs\":[{\"var_id\":\"x\",\"area\":\"coil\",\"address\":3,\"type\":\"bool\"}],\"outputs\":[{\"var_id\":\"y\",\"area\":\"coil\",\"address\":3,\"type\":\"bool\"}]}}",
         // same connection name twice
         "{\"a\":{" MB ",\"outputs\":[{\"var_id\":\"x\",\"address\":0,\"type\":\"uint16\"}]},"
         " \"a\":{" MB ",\"outputs\":[{\"var_id\":\"y\",\"address\":0,\"type\":\"uint16\"}]}}",
@@ -288,6 +295,15 @@ static void test_config(void)
         CHECK(vars_count() == 0); // nothing left behind
     }
     quiet(false);
+
+    // Modbus areas are separate address spaces: the same address is no overlap.
+    CHECK(load("{\"a\":{" MB ",\"inputs\":[{\"var_id\":\"h\",\"address\":0,\"type\":\"uint16\"},"
+               "{\"var_id\":\"c\",\"area\":\"coil\",\"address\":0,\"type\":\"bool\"}],"
+               "\"outputs\":[{\"var_id\":\"ir\",\"area\":\"input_register\",\"address\":0,\"type\":\"uint16\"},"
+               "{\"var_id\":\"di\",\"area\":\"discrete_input\",\"address\":0,\"type\":\"bool\"},"
+               "{\"var_id\":\"h1\",\"area\":\"holding\",\"address\":1,\"type\":\"uint16\"}]}}"));
+    CHECK(vars_count() == 5);
+    unload();
 
     // A valid TRDP config: bitsets expand to "<name>.<bit>" bools, unused bits are skipped.
     CHECK(load("{\"t\":{" TR ",\"local_ip\":\"0.0.0.0\","
@@ -491,10 +507,18 @@ static void mb_set(int addr, uint16_t v)
     mtx_unlock(&mb_mutex);
 }
 
+static uint8_t mb_coil(int addr)
+{
+    mtx_lock(&mb_mutex);
+    uint8_t v = mb_map->tab_bits[addr];
+    mtx_unlock(&mb_mutex);
+    return v;
+}
+
 static void test_modbus(void)
 {
     mtx_init(&mb_mutex, mtx_plain);
-    mb_map = modbus_mapping_new(0, 0, 100, 0);
+    mb_map = modbus_mapping_new(20, 20, 100, 20);
     thrd_t server;
     thrd_create(&server, mb_server, NULL);
     for (int i = 0; i < 100 && !atomic_load(&mb_ready); i++)
@@ -545,11 +569,42 @@ static void test_modbus(void)
     EVENTUALLY(api_read("le_out", NULL) == 65538);
     CHECK(api_timestamp("missing") == 0); // illegal address: reported, link kept
 
+    // The other data areas, all at the same address with different contents.
+    quiet(false);
+    unload();
+    mtx_lock(&mb_mutex);
+    mb_map->tab_registers[5] = 11;
+    mb_map->tab_input_registers[5] = 0x4050; // 3.25
+    mb_map->tab_input_registers[6] = 0x0000;
+    mb_map->tab_bits[5] = 0;
+    mb_map->tab_bits[6] = 1;
+    mb_map->tab_input_bits[5] = 1;
+    mtx_unlock(&mb_mutex);
+    CHECK(load("{\"plc\":{\"protocol\":\"modbus\",\"host\":\"127.0.0.1\",\"port\":15502,\"period_ms\":20,"
+               "\"inputs\":[{\"var_id\":\"lamp\",\"area\":\"coil\",\"address\":5,\"type\":\"bool\"}],"
+               "\"outputs\":[{\"var_id\":\"setpoint\",\"address\":5,\"type\":\"uint16\"},"
+               "{\"var_id\":\"relay\",\"area\":\"coil\",\"address\":6,\"type\":\"bool\"},"
+               "{\"var_id\":\"flow\",\"area\":\"input_register\",\"address\":5,\"type\":\"float32\"},"
+               "{\"var_id\":\"door\",\"area\":\"discrete_input\",\"address\":5,\"type\":\"bool\"},"
+               "{\"var_id\":\"no_coil\",\"area\":\"coil\",\"address\":500,\"type\":\"bool\"}]}}"));
+    quiet(true); // the unmapped coil is reported on purpose
+    CHECK(conns_start() == 0);
+    EVENTUALLY(api_read("setpoint", NULL) == 11);
+    EVENTUALLY(api_read("relay", NULL) == 1);
+    EVENTUALLY(api_read("flow", NULL) == 3.25);
+    EVENTUALLY(api_read("door", NULL) == 1);
+    CHECK(api_write("lamp", 1));
+    EVENTUALLY(mb_coil(5) == 1);
+    CHECK(api_write("lamp", 0));
+    EVENTUALLY(mb_coil(5) == 0);
+    CHECK(mb_reg(5) == 11);                // writing the coil left the register alone
+    CHECK(api_timestamp("no_coil") == 0);  // illegal address: reported, link kept
+
     // Drop the link: ammio reconnects and data flows again.
     int accepts = atomic_load(&mb_accepts);
     atomic_store(&mb_drop, true);
     EVENTUALLY(atomic_load(&mb_accepts) > accepts);
-    mb_set(10, 778);
+    mb_set(5, 778);
     EVENTUALLY(api_read("setpoint", NULL) == 778);
 
     quiet(false);

@@ -8,12 +8,15 @@
         "inputs": [
             { "var_id": "motor_speed_actual",   "address": 0,  "type": "uint16"  },
             { "var_id": "motor_current",        "address": 2,  "type": "float32" },
-            { "var_id": "fault_code",           "address": 4,  "type": "uint16"  }
+            { "var_id": "fault_code",           "address": 4,  "type": "uint16"  },
+            { "var_id": "door_closed",          "address": 0,  "type": "bool",    "area": "coil" }
         ],
         "outputs": [
             { "var_id": "motor_speed_setpoint", "address": 10, "type": "uint16"  },
             { "var_id": "target_temperature",   "address": 12, "type": "float32" },
-            { "var_id": "motor_enable",         "address": 14, "type": "bool"    }
+            { "var_id": "motor_enable",         "address": 14, "type": "bool"    },
+            { "var_id": "pump_running",         "address": 0,  "type": "bool",    "area": "discrete_input" },
+            { "var_id": "tank_level",           "address": 0,  "type": "uint16",  "area": "input_register" }
         ]
     }
 }
