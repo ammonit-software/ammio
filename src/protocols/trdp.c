@@ -1089,6 +1089,18 @@ static void md_callback(void *ref, TRDP_APP_SESSION_T app, const TRDP_MD_INFO_T 
     }
 }
 
+// A telegram is published while enabled, once any of its variables has a value
+// (or if it has none). Variables still without a value are sent as 0.
+static bool pd_wanted(const pd_t *pd)
+{
+    if (!enabled(pd->enable))
+        return false;
+    for (size_t i = 0; i < pd->field_count; i++)
+        if (!pd->fields[i].mirror && var_is_set(pd->fields[i].var))
+            return true;
+    return pd->field_count == 0;
+}
+
 static TRDP_ERR_T pd_publish(trdp_conn_t *t, pd_t *pd)
 {
     TRDP_PUB_T pub = NULL;
@@ -1152,7 +1164,7 @@ static int trdp_connect(void *self, char *err, size_t err_len)
         label = pd->label;
         if (i < t->pd_input_count)
         {
-            if (enabled(pd->enable) && (rc = pd_publish(t, pd)) != TRDP_NO_ERR)
+            if (pd_wanted(pd) && (rc = pd_publish(t, pd)) != TRDP_NO_ERR)
                 what = "publish";
         }
         else
@@ -1219,7 +1231,7 @@ static void pd_receive(trdp_conn_t *t, pd_t *pd)
 
 static void pd_send(trdp_conn_t *t, pd_t *pd)
 {
-    bool on = enabled(pd->enable);
+    bool on = pd_wanted(pd);
     if (on && !pd->handle)
     {
         TRDP_ERR_T rc = pd_publish(t, pd);

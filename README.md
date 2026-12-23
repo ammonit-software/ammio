@@ -165,7 +165,7 @@ Each area has its own addresses, so coil 0 and holding register 0 are different 
 
 ### OPC UA
 
-ammio is an OPC UA client. Each period it writes all inputs in one request and reads all outputs in one request.
+ammio is an OPC UA client. Each period it writes all inputs that have a value in one request and reads all outputs in one request.
 
 ```json
 {
@@ -216,7 +216,7 @@ Every telegram in `inputs` / `outputs` can have an **`enable_id`**: ammio create
 | `size` | | Payload size in bytes (up to 1432), must match the SUT's dataset |
 | `dest_ip` | | Destination of the telegram: multicast group or unicast IP. Required for inputs. For outputs, the multicast group to join (omit for unicast). |
 | `period_ms` | `100` | Inputs: publish interval. Outputs: expected interval; after 3 missed periods a timeout is logged and the last values are kept. |
-| `enable_id` | | Starts as 1. Inputs: 0 stops publishing, 1 starts again. Outputs: 0 stops updating the variables. |
+| `enable_id` | | Starts as 1. Inputs: 0 stops publishing, 1 starts again (once a variable has been written). Outputs: 0 stops updating the variables. |
 | `var_id`, `name` | | Optional, used in logs |
 | `variables` | | `var_id`, `offset` (bytes from the start of the payload), `type` |
 
@@ -254,6 +254,7 @@ Except for `Mn`/`Mr` inputs, `enable_id` is optional, starts as 1, and 0 makes a
 ## How it behaves
 
 - **One thread per connection.** Each connection connects, then repeatedly sends inputs and receives outputs. Protocol libraries never share a thread.
+- **Nothing is sent before it is set.** Modbus and OPC UA inputs are written only once a client has written them; until then the SUT keeps its own value. A TRDP `Pd` telegram is published once any of its variables has been written, with the others as 0. To send a 0, write 0.
 - **Automatic reconnection.** If a connection can't be established or is lost, ammio retries every second. Clients keep working throughout: reads return the last known value and its timestamp.
 - **Quiet logs.** Problems are logged once when they appear and once when they clear (`connected`, `connection lost`, `'x': Illegal data address`, `'x': OK again`), never once per cycle. Use `-v` for details.
 - **Problems with one variable don't drop the link.** Examples are a Modbus exception, an OPC UA node that doesn't exist, or a type mismatch. The variable is reported and everything else keeps flowing.
@@ -271,6 +272,8 @@ Config files have a flatter format:
 | Modbus `"mode": "tcp"` / `"rtu"` | Set `host` (TCP) or `device` (RTU) |
 | TRDP `size_bits`, bit `offset` | `size` and `offset` in bytes |
 | TRDP `multicast_ip` | `dest_ip` |
+
+Inputs are no longer sent as 0 from startup: they are sent once a client writes them. If your SUT relied on those zeros, write 0 explicitly.
 
 Everything else (`var_id`, `enable_id`, message data, `structs`, `reply_to`, topology counters, bitsets) keeps its meaning. Keys that v0.5 silently defaulted when missing (such as `type`) are now required. ammio recognises a v0.5 file and points here.
 

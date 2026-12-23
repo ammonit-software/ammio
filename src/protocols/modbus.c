@@ -411,6 +411,9 @@ static int modbus_cycle(void *self, char *err, size_t err_len)
     for (size_t i = 0; i < m->count; i++)
     {
         reg_t *r = &m->regs[i];
+        if (i < m->input_count && !var_is_set(r->var))
+            continue; // no value yet: leave the device's own value alone
+
         value_t value = {0};
         int rc = i < m->input_count ? write_reg(m, r) : read_reg(m, r, &value);
 

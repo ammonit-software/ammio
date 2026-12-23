@@ -531,7 +531,8 @@ static void test_modbus(void)
                "{\"var_id\":\"temp\",\"address\":2,\"type\":\"float32\"},"
                "{\"var_id\":\"delta\",\"address\":4,\"type\":\"int32\"},"
                "{\"var_id\":\"enable\",\"address\":6,\"type\":\"bool\"},"
-               "{\"var_id\":\"trim\",\"address\":7,\"type\":\"int8\"}],"
+               "{\"var_id\":\"trim\",\"address\":7,\"type\":\"int8\"},"
+               "{\"var_id\":\"unset\",\"address\":30,\"type\":\"uint32\"}],"
                "\"outputs\":[{\"var_id\":\"setpoint\",\"address\":10,\"type\":\"uint16\"},"
                "{\"var_id\":\"pressure\",\"address\":12,\"type\":\"float32\"},"
                "{\"var_id\":\"level\",\"address\":14,\"type\":\"int16\"},"
@@ -540,6 +541,8 @@ static void test_modbus(void)
                "\"word_order\":\"little\","
                "\"inputs\":[{\"var_id\":\"le_in\",\"address\":20,\"type\":\"float32\"}],"
                "\"outputs\":[{\"var_id\":\"le_out\",\"address\":22,\"type\":\"uint32\"}]}}"));
+    mb_set(30, 11); // the device's own values
+    mb_set(31, 22);
     quiet(true); // the unmapped register is reported on purpose
     CHECK(conns_start() == 0);
 
@@ -569,6 +572,19 @@ static void test_modbus(void)
     EVENTUALLY(api_read("le_out", NULL) == 65538);
     CHECK(api_timestamp("missing") == 0); // illegal address: reported, link kept
 
+    // An input nobody has written leaves the device's value alone; writing 0 sends 0.
+    CHECK(mb_reg(30) == 11 && mb_reg(31) == 22);
+
+    // Drop the link: ammio reconnects and data flows again.
+    int accepts = atomic_load(&mb_accepts);
+    atomic_store(&mb_drop, true);
+    EVENTUALLY(atomic_load(&mb_accepts) > accepts);
+    mb_set(10, 778);
+    EVENTUALLY(api_read("setpoint", NULL) == 778);
+    CHECK(mb_reg(30) == 11 && mb_reg(31) == 22); // nor after a reconnect
+    CHECK(api_write("unset", 0));
+    EVENTUALLY(mb_reg(30) == 0 && mb_reg(31) == 0);
+
     // The other data areas, all at the same address with different contents.
     quiet(false);
     unload();
@@ -578,10 +594,12 @@ static void test_modbus(void)
     mb_map->tab_input_registers[6] = 0x0000;
     mb_map->tab_bits[5] = 0;
     mb_map->tab_bits[6] = 1;
+    mb_map->tab_bits[7] = 1;
     mb_map->tab_input_bits[5] = 1;
     mtx_unlock(&mb_mutex);
     CHECK(load("{\"plc\":{\"protocol\":\"modbus\",\"host\":\"127.0.0.1\",\"port\":15502,\"period_ms\":20,"
-               "\"inputs\":[{\"var_id\":\"lamp\",\"area\":\"coil\",\"address\":5,\"type\":\"bool\"}],"
+               "\"inputs\":[{\"var_id\":\"lamp\",\"area\":\"coil\",\"address\":5,\"type\":\"bool\"},"
+               "{\"var_id\":\"unset_lamp\",\"area\":\"coil\",\"address\":7,\"type\":\"bool\"}],"
                "\"outputs\":[{\"var_id\":\"setpoint\",\"address\":5,\"type\":\"uint16\"},"
                "{\"var_id\":\"relay\",\"area\":\"coil\",\"address\":6,\"type\":\"bool\"},"
                "{\"var_id\":\"flow\",\"area\":\"input_register\",\"address\":5,\"type\":\"float32\"},"
@@ -597,15 +615,9 @@ static void test_modbus(void)
     EVENTUALLY(mb_coil(5) == 1);
     CHECK(api_write("lamp", 0));
     EVENTUALLY(mb_coil(5) == 0);
+    CHECK(mb_coil(7) == 1);                // never written by a client: left alone
     CHECK(mb_reg(5) == 11);                // writing the coil left the register alone
     CHECK(api_timestamp("no_coil") == 0);  // illegal address: reported, link kept
-
-    // Drop the link: ammio reconnects and data flows again.
-    int accepts = atomic_load(&mb_accepts);
-    atomic_store(&mb_drop, true);
-    EVENTUALLY(atomic_load(&mb_accepts) > accepts);
-    mb_set(5, 778);
-    EVENTUALLY(api_read("setpoint", NULL) == 778);
 
     quiet(false);
     unload();
@@ -679,11 +691,12 @@ static void test_opcua(void)
     if (!ua_server)
         return;
 
-    UA_Double speed = 0;
+    UA_Double speed = 0, unset = 5.5;
     UA_Boolean on = false;
     UA_Float temp = 0;
     UA_Int32 count = 0, other = 7;
     ua_add(UA_NODEID_STRING(1, "in.speed"), "in.speed", &UA_TYPES[UA_TYPES_DOUBLE], &speed);
+    ua_add(UA_NODEID_STRING(1, "in.unset"), "in.unset", &UA_TYPES[UA_TYPES_DOUBLE], &unset);
     ua_add(UA_NODEID_STRING(1, "in.on"), "in.on", &UA_TYPES[UA_TYPES_BOOLEAN], &on);
     ua_add(UA_NODEID_STRING(1, "out.temp"), "out.temp", &UA_TYPES[UA_TYPES_FLOAT], &temp);
     ua_add(UA_NODEID_NUMERIC(1, 5001), "out.count", &UA_TYPES[UA_TYPES_INT32], &count);
@@ -696,7 +709,8 @@ static void test_opcua(void)
     thrd_create(&loop, ua_loop, NULL);
 
     CHECK(load("{\"scada\":{\"protocol\":\"opcua\",\"endpoint\":\"opc.tcp://127.0.0.1:14840\",\"period_ms\":20,"
-               "\"inputs\":[{\"var_id\":\"speed\",\"node_id\":\"ns=1;s=in.speed\",\"type\":\"float64\"},"
+               "\"inputs\":[{\"var_id\":\"unset\",\"node_id\":\"ns=1;s=in.unset\",\"type\":\"float64\"},"
+               "{\"var_id\":\"speed\",\"node_id\":\"ns=1;s=in.speed\",\"type\":\"float64\"},"
                "{\"var_id\":\"on\",\"node_id\":\"ns=1;s=in.on\",\"type\":\"bool\"}],"
                "\"outputs\":[{\"var_id\":\"temp\",\"node_id\":\"ns=1;s=out.temp\",\"type\":\"float32\"},"
                "{\"var_id\":\"count\",\"node_id\":\"ns=1;i=5001\",\"type\":\"int32\"},"
@@ -709,6 +723,11 @@ static void test_opcua(void)
     CHECK(api_write("on", 1));
     EVENTUALLY(ua_get(UA_NODEID_STRING(1, "in.speed")) == 12.75);
     EVENTUALLY(ua_get(UA_NODEID_STRING(1, "in.on")) == 1);
+
+    // An input nobody has written leaves the server's value alone; writing 0 sends 0.
+    CHECK(ua_get(UA_NODEID_STRING(1, "in.unset")) == 5.5);
+    CHECK(api_write("unset", 0));
+    EVENTUALLY(ua_get(UA_NODEID_STRING(1, "in.unset")) == 0);
 
     temp = 36.5f;
     count = -42;
@@ -823,7 +842,9 @@ static void test_trdp(void)
     CHECK(load(config_from(tmpl, ip)));
     CHECK(conns_start() == 0);
 
-    // Process data
+    // Process data: nothing is published until a variable of the telegram has a value
+    sleep_ms(200);
+    CHECK(api_timestamp("rx_speed") == 0 && api_timestamp("rx_flags") == 0);
     CHECK(api_write("tx_speed", 513));
     CHECK(api_write("tx_flags.door", 1));  // bit 0 = 0x80
     CHECK(api_write("tx_flags.fault", 1)); // bit 2 = 0x20
