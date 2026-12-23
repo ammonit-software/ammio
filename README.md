@@ -98,7 +98,7 @@ Clients send JSON requests over nng REQ/REP (TCP by default). Every request gets
 
 - `value` is a JSON number, or `true`/`false` for `bool` variables (numbers 0/1 are accepted too).
 - In `read`, `type` is a numeric code: `0` uint8, `1` int8, `2` uint16, `3` int16, `4` uint32, `5` int32, `6` float32, `7` float64, `8` bool. `list_vars` gives the names.
-- `timestamp` is the time of the last update, in nanoseconds since the Unix epoch: the last client write for inputs, the last value received from the SUT for outputs. `0` means never updated. Use it to detect stale data.
+- `timestamp` is the time of the last update, in nanoseconds since the Unix epoch: the last client write for inputs, the last value received from the SUT for outputs. `0` means never updated. Use it to detect stale data. It is a whole number larger than 2^53, so read it as a 64-bit integer: parsers that turn every number into a double (such as JavaScript's) round it.
 - Writes are exact. A value that doesn't fit the variable's type (out of range, or a fraction for an integer type) is rejected, never truncated.
 - Reading several variables (`var_ids`) returns one consistent snapshot, in the order requested. An unknown id fails the whole request.
 - Writing several variables (`values`) applies all of them at once, or none if any is invalid. Use it for values that belong together: a TRDP telegram or an OPC UA write request never carries half of the update. Modbus sends the whole update within one cycle, but only neighbouring addresses share a request.

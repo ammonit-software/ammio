@@ -15,6 +15,7 @@
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <inttypes.h>
 #include <math.h>
 #include <net/if.h>
 #include <sys/select.h>
@@ -134,6 +135,19 @@ static double api_read(const char *name, uint64_t *timestamp)
     }
     cJSON_Delete(r);
     return d;
+}
+
+// True if the reply carries the variable's timestamp exactly, to the nanosecond.
+static bool exact_timestamp(const char *request, const char *name)
+{
+    uint64_t ts = 0;
+    char expected[64];
+    var_get(vars_find(name), &ts);
+    snprintf(expected, sizeof(expected), "\"timestamp\":%" PRIu64 "}", ts);
+    char *resp = server_handle(request, strlen(request));
+    bool found = strstr(resp, expected) != NULL;
+    cJSON_free(resp);
+    return found;
 }
 
 static uint64_t api_timestamp(const char *name)
@@ -426,6 +440,13 @@ static void test_api(void)
     CHECK(api_write("speed", 1234));
     CHECK(api_read("speed", NULL) == 1234);
     CHECK(api_timestamp("speed") > 0);
+    for (int i = 0; i < 10; i++) // a rounded timestamp can be exact by chance
+    {
+        CHECK(api_write("speed", 1234));
+        CHECK(exact_timestamp("{\"cmd\":\"read\",\"var_id\":\"speed\"}", "speed"));
+        CHECK(exact_timestamp("{\"cmd\":\"read\",\"var_ids\":[\"speed\"]}", "speed"));
+    }
+    CHECK(exact_timestamp("{\"cmd\":\"read\",\"var_id\":\"state\"}", "state")); // never set: 0
     CHECK(api_write("t", 21.5) && api_read("t", NULL) == 21.5);
 
     CHECK(api_error("{\"cmd\":\"write\",\"var_id\":\"on\",\"value\":true}") == 0);

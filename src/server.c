@@ -6,6 +6,7 @@
 #include <nng/nng.h>
 #include <nng/protocol/reqrep0/rep.h>
 
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,7 +59,11 @@ static cJSON *var_to_json(const var_t *var, value_t value, uint64_t ts)
         cJSON_AddBoolToObject(obj, "value", value.b);
     else
         cJSON_AddNumberToObject(obj, "value", value_to_double(var_type(var), value));
-    cJSON_AddNumberToObject(obj, "timestamp", (double)ts);
+
+    // Written as raw digits: a double (cJSON's number type) can't hold it exactly.
+    char digits[24];
+    snprintf(digits, sizeof(digits), "%" PRIu64, ts);
+    cJSON_AddRawToObject(obj, "timestamp", digits);
     return obj;
 }
 
