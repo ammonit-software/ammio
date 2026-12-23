@@ -501,6 +501,12 @@ static modbus_mapping_t *mb_map;
 static mtx_t mb_mutex;
 static atomic_bool mb_ready = false, mb_drop = false;
 static atomic_int mb_accepts = 0;
+static atomic_int mb_requests = 0, mb_cycles = 0;
+
+// How the server treats requests for several variables (more than 1 bit or 2
+// registers): refuses all of them, or does not answer such register reads.
+enum { GROUPS_OK, GROUPS_REFUSED, GROUPS_IGNORED };
+static atomic_int mb_groups = GROUPS_OK;
 
 // Minimal multi-client Modbus TCP server (select loop, as in libmodbus' examples).
 static int mb_server(void *arg)
@@ -556,6 +562,20 @@ static int mb_server(void *arg)
             int rc = modbus_receive(ctx, query);
             if (rc > 0)
             {
+                atomic_fetch_add(&mb_requests, 1);
+                int groups = atomic_load(&mb_groups);
+                int function = query[7], address = query[8] << 8 | query[9];
+                int quantity = function == 5 || function == 6 ? 1 : query[10] << 8 | query[11];
+                bool several = quantity > (function == 3 || function == 16 ? 2 : 1);
+                if (function == 2 && address == 10) // test_modbus_groups: once per cycle
+                    atomic_fetch_add(&mb_cycles, 1);
+                if (groups == GROUPS_REFUSED && several)
+                {
+                    modbus_reply_exception(ctx, query, MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE);
+                    continue;
+                }
+                if (groups == GROUPS_IGNORED && several && function == 3)
+                    continue;
                 mtx_lock(&mb_mutex);
                 modbus_reply(ctx, query, rc, mb_map);
                 mtx_unlock(&mb_mutex);
@@ -590,6 +610,85 @@ static uint8_t mb_coil(int addr)
     uint8_t v = mb_map->tab_bits[addr];
     mtx_unlock(&mb_mutex);
     return v;
+}
+
+// Average number of requests in a cycle.
+static int mb_requests_per_cycle(void)
+{
+    int cycles = atomic_load(&mb_cycles), requests = atomic_load(&mb_requests);
+    sleep_ms(400);
+    cycles = atomic_load(&mb_cycles) - cycles;
+    requests = atomic_load(&mb_requests) - requests;
+    return cycles ? (requests + cycles / 2) / cycles : 0;
+}
+
+// Neighbouring addresses share a request; a device that dislikes it still works.
+static void test_modbus_groups(void)
+{
+    const char *config =
+        "{\"plc\":{\"protocol\":\"modbus\",\"host\":\"127.0.0.1\",\"port\":15502,\"period_ms\":20,"
+        "\"inputs\":[{\"var_id\":\"i0\",\"address\":40,\"type\":\"uint16\"},"
+        "{\"var_id\":\"i1\",\"address\":41,\"type\":\"float32\"},"
+        "{\"var_id\":\"i2\",\"address\":43,\"type\":\"uint16\"},"
+        "{\"var_id\":\"c0\",\"area\":\"coil\",\"address\":10,\"type\":\"bool\"},"
+        "{\"var_id\":\"c1\",\"area\":\"coil\",\"address\":11,\"type\":\"bool\"}],"
+        "\"outputs\":[{\"var_id\":\"o2\",\"address\":53,\"type\":\"uint16\"}," // not in address order
+        "{\"var_id\":\"o0\",\"address\":50,\"type\":\"uint16\"},"
+        "{\"var_id\":\"o1\",\"address\":51,\"type\":\"uint32\"},"
+        "{\"var_id\":\"d0\",\"area\":\"discrete_input\",\"address\":10,\"type\":\"bool\"},"
+        "{\"var_id\":\"d1\",\"area\":\"discrete_input\",\"address\":11,\"type\":\"bool\"}%s]}}";
+    char json[2048];
+
+    for (int groups = GROUPS_OK; groups <= GROUPS_IGNORED; groups++)
+    {
+        mtx_lock(&mb_mutex);
+        for (int i = 40; i < 44; i++)
+            mb_map->tab_registers[i] = 9;
+        for (int i = 0; i < 4; i++)
+            mb_map->tab_registers[50 + i] = (uint16_t)(i + 1);
+        mb_map->tab_bits[10] = 1;
+        mb_map->tab_bits[11] = 0;
+        mb_map->tab_input_bits[10] = 0;
+        mb_map->tab_input_bits[11] = 1;
+        mtx_unlock(&mb_mutex);
+        atomic_store(&mb_groups, groups);
+
+        snprintf(json, sizeof(json), config, "");
+        CHECK(load(json));
+        quiet(true); // the refusals are reported on purpose
+        CHECK(conns_start() == 0);
+        CHECK(api_error("{\"cmd\":\"write\",\"values\":{\"i0\":7,\"i2\":8,\"c0\":false,\"c1\":true}}") == 0);
+        EVENTUALLY(api_read("o0", NULL) == 1 && api_read("o1", NULL) == 0x20003 && api_read("o2", NULL) == 4);
+        EVENTUALLY(api_read("d0", NULL) == 0 && api_read("d1", NULL) == 1);
+        EVENTUALLY(mb_reg(40) == 7 && mb_reg(43) == 8 && mb_coil(10) == 0 && mb_coil(11) == 1);
+        CHECK(mb_reg(41) == 9 && mb_reg(42) == 9); // i1 has no value: skipped, not zeroed
+        CHECK(api_write("i1", 21.5));
+        EVENTUALLY(mb_reg(41) == 0x41AC && mb_reg(42) == 0);
+
+        // Grouped: inputs, coils, outputs, discrete inputs. Refused: one per variable.
+        // Ignored: only the outputs are split, into three.
+        sleep_ms(100);
+        CHECK(mb_requests_per_cycle() == (groups == GROUPS_OK ? 4 : groups == GROUPS_REFUSED ? 10 : 6));
+        quiet(false);
+        unload();
+    }
+    atomic_store(&mb_groups, GROUPS_OK);
+
+    // The register map ends at 99: a bad address does not take its neighbours down.
+    mb_set(98, 5);
+    mb_set(99, 6);
+    snprintf(json, sizeof(json), config,
+             ",{\"var_id\":\"e0\",\"address\":98,\"type\":\"uint16\"},"
+             "{\"var_id\":\"e1\",\"address\":99,\"type\":\"uint16\"},"
+             "{\"var_id\":\"e2\",\"address\":100,\"type\":\"uint16\"}");
+    CHECK(load(json));
+    quiet(true);
+    CHECK(conns_start() == 0);
+    EVENTUALLY(api_read("e0", NULL) == 5 && api_read("e1", NULL) == 6);
+    CHECK(api_timestamp("e2") == 0);
+    CHECK(mb_requests_per_cycle() == 4); // outputs, discrete inputs, e0+e1, e2
+    quiet(false);
+    unload();
 }
 
 static void test_modbus(void)
@@ -698,6 +797,8 @@ static void test_modbus(void)
 
     quiet(false);
     unload();
+
+    test_modbus_groups();
 }
 
 // --- OPC UA end-to-end -------------------------------------------------------

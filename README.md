@@ -101,7 +101,7 @@ Clients send JSON requests over nng REQ/REP (TCP by default). Every request gets
 - `timestamp` is the time of the last update, in nanoseconds since the Unix epoch: the last client write for inputs, the last value received from the SUT for outputs. `0` means never updated. Use it to detect stale data.
 - Writes are exact. A value that doesn't fit the variable's type (out of range, or a fraction for an integer type) is rejected, never truncated.
 - Reading several variables (`var_ids`) returns one consistent snapshot, in the order requested. An unknown id fails the whole request.
-- Writing several variables (`values`) applies all of them at once, or none if any is invalid. Use it for values that belong together: a TRDP telegram or an OPC UA write request never carries half of the update. Modbus still sends one request per variable, one after another.
+- Writing several variables (`values`) applies all of them at once, or none if any is invalid. Use it for values that belong together: a TRDP telegram or an OPC UA write request never carries half of the update. Modbus sends the whole update within one cycle, but only neighbouring addresses share a request.
 
 Errors are returned as `{"error": <code>, "message": "<what went wrong>"}`:
 
@@ -164,6 +164,8 @@ Variables: `var_id`, `address` (0-based), `type`, and optionally `area`. In regi
 | `"coil"` | Coils | inputs, outputs | `bool` |
 | `"input_register"` | Input registers | outputs | all |
 | `"discrete_input"` | Discrete inputs | outputs | `bool` |
+
+Neighbouring addresses in the same area share one request, up to the protocol's limit (125 registers or 2000 bits per read). Outputs are grouped in any order; inputs are written in the order of the config, so list neighbouring inputs in address order to group them. If the device refuses or ignores a grouped request, ammio falls back to one request per variable, so one bad address never affects its neighbours.
 
 Each area has its own addresses, so coil 0 and holding register 0 are different variables. `inputs` and `outputs` keep their ammio meaning (see the table above): a Modbus *input register* or *discrete input* is something the SUT produces, so it goes in `outputs`.
 
