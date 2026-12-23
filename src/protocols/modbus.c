@@ -1,5 +1,6 @@
 // Modbus TCP / RTU master. Once per period, inputs are written to holding
 // registers or coils, and outputs are read from any of the four data areas.
+// Neighbouring addresses share one request.
 
 #include "../json.h"
 #include "../log.h"
@@ -40,7 +41,12 @@ typedef struct
     area_t area;
     uint16_t address;
     uint16_t count; // registers used by the type, or 1 bit
-    bool failing;
+
+    value_t value;    // inputs: value to send in this cycle
+    bool ready;       // inputs: has a value
+    bool failing;     // refused by the device: requested on its own until it works
+    bool alone;       // the device can't handle it in a group: always on its own
+    size_t proven;    // length of the last group starting here that worked
 } reg_t;
 
 typedef struct
@@ -48,7 +54,7 @@ typedef struct
     const char *conn;
     modbus_t *ctx;
     bool little_words; // word order for multi-register values
-    reg_t *regs;       // inputs first, then outputs
+    reg_t *regs;       // inputs (config order), then outputs (address order)
     size_t input_count, count;
 } modbus_conn_t;
 
@@ -62,7 +68,7 @@ static uint16_t reg_count(type_t type)
 static void encode(const modbus_conn_t *m, const reg_t *r, uint16_t *regs)
 {
     type_t type = var_type(r->var);
-    value_t v = var_get(r->var, NULL);
+    value_t v = r->value;
 
     switch (type)
     {
@@ -216,6 +222,12 @@ static bool check_overlaps(const modbus_conn_t *m)
     return ok;
 }
 
+static int by_address(const void *a, const void *b)
+{
+    const reg_t *ra = a, *rb = b;
+    return ra->area != rb->area ? (int)ra->area - (int)rb->area : (int)ra->address - (int)rb->address;
+}
+
 static void modbus_destroy(void *self)
 {
     modbus_conn_t *m = self;
@@ -342,6 +354,9 @@ static void *modbus_create(const char *conn, const cJSON *spec, uint32_t *period
         m->input_count = m->count;
         ok &= parse_regs(m, outputs, "outputs", DIR_OUTPUT);
         ok &= check_overlaps(m);
+        // Sorting lets more outputs share a request. Inputs keep the order of the
+        // config, because the order of writes can matter to the device.
+        qsort(m->regs + m->input_count, m->count - m->input_count, sizeof(*m->regs), by_address);
     }
 
     if (!ok)
@@ -372,70 +387,167 @@ static bool is_exception(int e)
     return e >= EMBXILFUN && e <= EMBXGTAR;
 }
 
-// Both return the number of registers or bits transferred, or -1 (see errno).
-static int write_reg(modbus_conn_t *m, const reg_t *r)
+// How many variables starting at `r` fit in one request: neighbours in the same
+// area, up to the protocol's limit.
+static size_t group_size(const reg_t *r, const reg_t *end, bool write)
 {
-    if (r->area == AREA_COIL)
-        return modbus_write_bit(m->ctx, r->address, var_get(r->var, NULL).b);
+    bool bits = area_info[r->area].bits;
+    int max = write ? (bits ? MODBUS_MAX_WRITE_BITS : MODBUS_MAX_WRITE_REGISTERS)
+                    : (bits ? MODBUS_MAX_READ_BITS : MODBUS_MAX_READ_REGISTERS);
+    int total = r->count;
+    size_t n = 1;
 
-    uint16_t regs[4] = {0};
-    encode(m, r, regs);
-    return modbus_write_registers(m->ctx, r->address, r->count, regs);
+    if (r->failing || r->alone)
+        return 1;
+    for (const reg_t *q = r + 1; q < end; q++, n++)
+    {
+        if (q->area != r->area || q->address != r->address + total || total + q->count > max ||
+            q->failing || q->alone || (write && !q->ready))
+            break;
+        total += q->count;
+    }
+    return n;
 }
 
-static int read_reg(modbus_conn_t *m, const reg_t *r, value_t *out)
+// Writes or reads `n` neighbouring variables in one request. Returns -1 on error (see errno).
+static int transfer(modbus_conn_t *m, const reg_t *r, size_t n, bool write)
 {
-    uint16_t regs[4] = {0};
-    uint8_t bit = 0;
+    uint16_t regs[MODBUS_MAX_READ_REGISTERS] = {0};
+    uint8_t bits[MODBUS_MAX_READ_BITS] = {0};
+    const bool is_bits = area_info[r->area].bits;
+    const int address = r->address;
+    const int total = r[n - 1].address + r[n - 1].count - address;
     int rc = -1;
+
+    if (write)
+    {
+        for (size_t i = 0; i < n; i++)
+        {
+            if (is_bits)
+                bits[i] = r[i].value.b;
+            else
+                encode(m, &r[i], &regs[r[i].address - address]);
+        }
+        if (!is_bits)
+            rc = modbus_write_registers(m->ctx, address, total, regs);
+        else if (n == 1)
+            rc = modbus_write_bit(m->ctx, address, bits[0]);
+        else
+            rc = modbus_write_bits(m->ctx, address, total, bits);
+        return rc == total ? 0 : -1;
+    }
 
     switch (r->area)
     {
-        case AREA_COIL:           rc = modbus_read_bits(m->ctx, r->address, 1, &bit); break;
-        case AREA_DISCRETE_INPUT: rc = modbus_read_input_bits(m->ctx, r->address, 1, &bit); break;
-        case AREA_INPUT_REGISTER: rc = modbus_read_input_registers(m->ctx, r->address, r->count, regs); break;
-        default:                  rc = modbus_read_registers(m->ctx, r->address, r->count, regs); break;
+        case AREA_COIL:           rc = modbus_read_bits(m->ctx, address, total, bits); break;
+        case AREA_DISCRETE_INPUT: rc = modbus_read_input_bits(m->ctx, address, total, bits); break;
+        case AREA_INPUT_REGISTER: rc = modbus_read_input_registers(m->ctx, address, total, regs); break;
+        default:                  rc = modbus_read_registers(m->ctx, address, total, regs); break;
+    }
+    if (rc != total)
+        return -1;
+
+    vars_lock();
+    for (size_t i = 0; i < n; i++)
+        var_set(r[i].var, is_bits ? (value_t){.b = bits[i] != 0}
+                                  : decode(m, &r[i], &regs[r[i].address - address]));
+    vars_unlock();
+    return 0;
+}
+
+// One variable in its own request. Returns -1 if the link is lost (see errno).
+static int transfer_one(modbus_conn_t *m, reg_t *r, bool write)
+{
+    if (transfer(m, r, 1, write) == 0)
+    {
+        conn_report(m->conn, var_id(r->var), &r->failing, NULL);
+        return 0;
+    }
+    int e = errno;
+    if (!is_exception(e))
+        return -1;
+
+    char problem[160];
+    snprintf(problem, sizeof(problem), "%s %s %u: %s", write ? "cannot write" : "cannot read",
+             area_info[r->area].label, r->address, modbus_strerror(e));
+    conn_report(m->conn, var_id(r->var), &r->failing, problem);
+    return 0;
+}
+
+static void stop_grouping(const modbus_conn_t *m, reg_t *r, size_t n)
+{
+    log_info("%s: the device does not accept %ss %u..%u in one request, using one per variable",
+             m->conn, area_info[r->area].label, r->address, r[n - 1].address + r[n - 1].count - 1);
+    for (size_t i = 0; i < n; i++)
+        r[i].alone = true;
+}
+
+// Neighbours in one request. If the device refuses it, falls back to one request
+// per variable, so that one bad address does not affect the others: it is then
+// marked as failing and left out of the next group.
+static int transfer_group(modbus_conn_t *m, reg_t *r, size_t n, bool write)
+{
+    if (transfer(m, r, n, write) == 0)
+    {
+        r->proven = n;
+        return 0;
     }
 
-    if (area_info[r->area].bits)
-        *out = (value_t){.b = bit != 0};
-    else
-        *out = decode(m, r, regs);
-    return rc;
+    int e = errno;
+    bool worked_before = r->proven >= n;
+    r->proven = 0;
+    if (!is_exception(e))
+    {
+        // Some devices don't answer a request that is too long for them. Without
+        // this, ammio would reconnect and send the same request forever.
+        if (!worked_before)
+            stop_grouping(m, r, n);
+        errno = e;
+        return -1;
+    }
+
+    bool any_failing = false;
+    for (size_t i = 0; i < n; i++)
+    {
+        if (transfer_one(m, &r[i], write) != 0)
+            return -1;
+        any_failing |= r[i].failing;
+    }
+    if (!any_failing && !worked_before)
+        stop_grouping(m, r, n); // every address is fine, so the group itself is the problem
+    return 0;
 }
 
 static int modbus_cycle(void *self, char *err, size_t err_len)
 {
     modbus_conn_t *m = self;
+    const reg_t *inputs_end = m->regs + m->input_count, *end = m->regs + m->count;
 
-    for (size_t i = 0; i < m->count; i++)
+    // One snapshot of all inputs, so that a batch write goes out within one cycle.
+    vars_lock();
+    for (reg_t *r = m->regs; r < inputs_end; r++)
     {
-        reg_t *r = &m->regs[i];
-        if (i < m->input_count && !var_is_set(r->var))
-            continue; // no value yet: leave the device's own value alone
+        r->ready = var_is_set(r->var);
+        r->value = var_get(r->var, NULL);
+    }
+    vars_unlock();
 
-        value_t value = {0};
-        int rc = i < m->input_count ? write_reg(m, r) : read_reg(m, r, &value);
-
-        if (rc != r->count)
+    for (reg_t *r = m->regs; r < end;)
+    {
+        bool write = r < inputs_end;
+        if (write && !r->ready)
         {
-            int e = errno;
-            if (!is_exception(e))
-            {
-                snprintf(err, err_len, "%s", modbus_strerror(e));
-                return -1;
-            }
-            char problem[160];
-            snprintf(problem, sizeof(problem), "%s %s %u: %s",
-                     i < m->input_count ? "cannot write" : "cannot read",
-                     area_info[r->area].label, r->address, modbus_strerror(e));
-            conn_report(m->conn, var_id(r->var), &r->failing, problem);
+            r++; // no value yet: leave the device's own value alone
             continue;
         }
-
-        if (i >= m->input_count)
-            var_set(r->var, value);
-        conn_report(m->conn, var_id(r->var), &r->failing, NULL);
+        size_t n = group_size(r, write ? inputs_end : end, write);
+        int rc = n > 1 ? transfer_group(m, r, n, write) : transfer_one(m, r, write);
+        if (rc != 0)
+        {
+            snprintf(err, err_len, "%s", modbus_strerror(errno));
+            return -1;
+        }
+        r += n;
     }
     return 0;
 }
